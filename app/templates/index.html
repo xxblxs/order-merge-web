@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>工单截图拼接工具</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        .drop-zone { min-height: 120px; transition: all 0.2s; }
+        .drop-zone.drag-over { border-color: #3b82f6; background: #eff6ff; }
+        .thumb-card { transition: transform 0.15s; }
+        .thumb-card:hover { transform: scale(1.03); }
+        .tag-list { background: #dbeafe; color: #1e40af; }
+        .tag-detail { background: #dcfce7; color: #166534; }
+        .tag-config { background: #fef3c7; color: #92400e; }
+        .tag-unknown { background: #f3f4f6; color: #6b7280; }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+    <div class="max-w-5xl mx-auto px-4 py-8">
+
+        <!-- Header -->
+        <div class="text-center mb-8">
+            <h1 class="text-3xl font-bold text-gray-800">工单截图拼接工具</h1>
+            <p class="text-gray-500 mt-2">上传截图 → 自动识别分类 → 确认工单号 → 一键拼接</p>
+            <p id="systemInfo" class="text-sm text-blue-500 mt-1 hidden"></p>
+        </div>
+
+        <!-- Step 1: Upload -->
+        <div class="bg-white rounded-xl shadow-sm p-6 mb-6">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">1. 上传截图</h2>
+            <div id="uploadZone" class="drop-zone border-2 border-dashed border-gray-300 rounded-lg p-8 text-center cursor-pointer hover:border-blue-400">
+                <p class="text-gray-400 text-lg">拖拽图片到这里，或点击选择文件</p>
+                <p class="text-gray-400 text-sm mt-1">支持 PNG / JPG / JPEG · 支持丰田、保时捷、宝马、奔驰等各种系统</p>
+                <input type="file" id="fileInput" multiple accept="image/*" class="hidden">
+            </div>
+        </div>
+
+        <!-- Step 2: Classify -->
+        <div id="step2" class="bg-white rounded-xl shadow-sm p-6 mb-6 hidden">
+            <div class="flex items-center justify-between mb-4">
+                <h2 class="text-lg font-semibold text-gray-700">
+                    2. 确认分类
+                    <span class="text-sm font-normal text-gray-400">（已自动识别，可点击切换）</span>
+                </h2>
+            </div>
+            <p class="text-gray-500 text-sm mb-4">
+                点击图片切换类型：
+                <span class="inline-block px-2 py-0.5 rounded tag-list text-sm font-medium">列表页</span> /
+                <span class="inline-block px-2 py-0.5 rounded tag-detail text-sm font-medium">详情页</span> /
+                <span class="inline-block px-2 py-0.5 rounded tag-config text-sm font-medium">配置页(不拼接)</span>
+            </p>
+            <div id="thumbGrid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"></div>
+        </div>
+
+        <!-- Step 3: Mapping -->
+        <div id="step3" class="bg-white rounded-xl shadow-sm p-6 mb-6 hidden">
+            <h2 class="text-lg font-semibold text-gray-700 mb-4">
+                3. 确认工单号
+                <span class="text-sm font-normal text-gray-400">（已自动识别，可手动修改）</span>
+            </h2>
+            <div class="mb-6">
+                <h3 class="font-medium text-gray-600 mb-3">列表页</h3>
+                <div id="listPages" class="space-y-3"></div>
+            </div>
+            <div>
+                <h3 class="font-medium text-gray-600 mb-3">详情页</h3>
+                <div id="detailPages" class="space-y-3"></div>
+            </div>
+            <div id="configSection" class="mt-6 hidden">
+                <h3 class="font-medium text-gray-400 mb-3">配置页（不参与拼接）</h3>
+                <div id="configPages" class="space-y-2"></div>
+            </div>
+        </div>
+
+        <!-- Step 4: Merge -->
+        <div id="step4" class="text-center hidden">
+            <button id="mergeBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-8 rounded-lg text-lg transition">
+                开始拼接
+            </button>
+            <p id="statusText" class="text-gray-500 mt-3"></p>
+        </div>
+
+    </div>
+
+    <script>
+        /* ======== State ======== */
+        const files = new Map();
+        const TYPE_CYCLE = ['list', 'detail', 'config'];
+
+        /* ======== DOM ======== */
+        const $ = id => document.getElementById(id);
+        const uploadZone  = $('uploadZone');
+        const fileInput   = $('fileInput');
+        const thumbGrid   = $('thumbGrid');
+        const step2       = $('step2');
+        const step3       = $('step3');
+        const step4       = $('step4');
+        const listPagesDiv   = $('listPages');
+        const detailPagesDiv = $('detailPages');
+        const configPagesDiv = $('configPages');
+        const configSection  = $('configSection');
+        const mergeBtn    = $('mergeBtn');
+        const statusText  = $('statusText');
+        const systemInfo  = $('systemInfo');
+
+        /* ======== Upload ======== */
+        uploadZone.addEventListener('click', () => fileInput.click());
+        uploadZone.addEventListener('dragover', e => { e.preventDefault(); uploadZone.classList.add('drag-over'); });
+        uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('drag-over'));
+        uploadZone.addEventListener('drop', e => { e.preventDefault(); uploadZone.classList.remove('drag-over'); handleFiles(e.dataTransfer.files); });
+        fileInput.addEventListener('change', e => handleFiles(e.target.files));
+
+        function handleFiles(fileList) {
+            for (const file of fileList) {
+                if (!file.type.startsWith('image/')) continue;
+                if (files.has(file.name)) continue;
+                const reader = new FileReader();
+                reader.onload = e => {
+                    files.set(file.name, {
+                        file, type: 'list', dataUrl: e.target.result,
+                        ocrDone: false, system: '', orderIds: '', orderId: '',
+                    });
+                    renderThumbs();
+                    showSteps();
+                    ocrFile(file);
+                };
+                reader.readAsDataURL(file);
+            }
+        }
+
+        /* ======== OCR ======== */
+        async function ocrFile(file) {
+            try {
+                const fd = new FormData();
+                fd.append('image', file);
+                const resp = await fetch('/api/ocr', { method: 'POST', body: fd });
+                if (!resp.ok) return;
+                const result = await resp.json();
+                const info = files.get(file.name);
+                if (!info) return;
+
+                if (['list', 'detail', 'config'].includes(result.type)) {
+                    info.type = result.type;
+                }
+                info.system = result.system || '';
+
+                if (result.order_ids && result.order_ids.length > 0) {
+                    if (info.type === 'list') {
+                        info.orderIds = result.order_ids.join(',');
+                    } else if (info.type === 'detail') {
+                        info.orderId = result.order_ids[0];
+                    }
+                }
+                info.ocrDone = true;
+                renderThumbs();
+                renderMapping();
+                updateSystemInfo();
+            } catch (e) {
+                console.error('OCR failed for', file.name, e);
+            }
+        }
+
+        function updateSystemInfo() {
+            const systems = new Set();
+            for (const [, info] of files) {
+                if (info.system && info.system !== 'unknown') systems.add(info.system);
+            }
+            if (systems.size > 0) {
+                systemInfo.textContent = '检测到系统：' + [...systems].join(' + ');
+                systemInfo.classList.remove('hidden');
+            }
+        }
+
+        /* ======== Thumbnails ======== */
+        function tagClass(type) {
+            return { list: 'tag-list', detail: 'tag-detail', config: 'tag-config' }[type] || 'tag-unknown';
+        }
+        function tagText(type) {
+            return { list: '列表页', detail: '详情页', config: '配置页' }[type] || '未知';
+        }
+
+        function renderThumbs() {
+            thumbGrid.innerHTML = '';
+            for (const [name, info] of files) {
+                const card = document.createElement('div');
+                card.className = `thumb-card rounded-lg border border-gray-200 overflow-hidden cursor-pointer ${info.type === 'config' ? 'opacity-50' : ''}`;
+                card.innerHTML = `
+                    <img src="${info.dataUrl}" class="w-full h-32 object-cover">
+                    <div class="p-2">
+                        <p class="text-xs text-gray-500 truncate" title="${name}">${name}</p>
+                        <span class="inline-block mt-1 px-2 py-0.5 rounded text-xs font-medium ${tagClass(info.type)}">${tagText(info.type)}</span>
+                        ${info.ocrDone
+                            ? '<span class="ml-1 text-xs text-green-500">✓</span>'
+                            : '<span class="ml-1 text-xs text-gray-400 animate-pulse">识别中...</span>'}
+                    </div>`;
+                card.addEventListener('click', () => {
+                    const i = TYPE_CYCLE.indexOf(info.type);
+                    info.type = TYPE_CYCLE[(i + 1) % TYPE_CYCLE.length];
+                    renderThumbs();
+                    renderMapping();
+                });
+                thumbGrid.appendChild(card);
+            }
+        }
+
+        function showSteps() {
+            if (files.size > 0) { step2.classList.remove('hidden'); renderMapping(); }
+        }
+
+        /* ======== Mapping ======== */
+        function renderMapping() {
+            const listFiles = [], detailFiles = [], configFiles = [];
+            for (const [name, info] of files) {
+                if (info.type === 'list')       listFiles.push(name);
+                else if (info.type === 'detail') detailFiles.push(name);
+                else if (info.type === 'config') configFiles.push(name);
+            }
+
+            if (!listFiles.length && !detailFiles.length) {
+                step3.classList.add('hidden');
+                step4.classList.add('hidden');
+                return;
+            }
+            step3.classList.remove('hidden');
+            step4.classList.remove('hidden');
+
+            // List pages
+            listPagesDiv.innerHTML = '';
+            listFiles.forEach((name, idx) => {
+                const info = files.get(name);
+                const div = document.createElement('div');
+                div.className = 'flex items-center gap-3 p-3 bg-blue-50 rounded-lg';
+                div.innerHTML = `
+                    <img src="${info.dataUrl}" class="w-16 h-12 object-cover rounded">
+                    <div class="flex-1 min-w-0">
+                        <p class="text-sm font-medium text-gray-700 truncate">列表页 ${idx + 1}: ${name}</p>
+                        <input type="text" data-list="${name}" placeholder="输入工单号，逗号分隔"
+                            class="mt-1 w-full text-sm border border-gray-300 rounded px-2 py-1 focus:outline-none focus:border-blue-400">
+                    </div>
+                    <button class="text-red-400 hover:text-red-600 text-sm" data-remove="${name}">删除</button>`;
+                listPagesDiv.appendChild(div);
+            });
+
+            // Detail pages
+            detailPagesDiv.innerHTML = '';
+            detailFiles.forEach(name => {
+                const info = files.get(name);
+                const div = document.createElement('div');
+                div.className = 'flex items-center gap-3 p-3 bg-green-50 rounded-lg';
+                div.innerHTML = `
+                    <img src="${info.dataUrl}" class="w-16 h-12 object-cover rounded">
+                    <div class="flex-1 min-w-0">
+                        <p class="text-sm font-medium text-gray-700 truncate">详情页: ${name}</p>
+                        <input type="text" data-detail="${name}" placeholder="输入工单号"
+                            class="mt-1 w-full text-sm border border-gray-300 rounded px-2 py-1 focus:outline-none focus:border-blue-400">
+                    </div>
+                    <button class="text-red-400 hover:text-red-600 text-sm" data-remove="${name}">删除</button>`;
+                detailPagesDiv.appendChild(div);
+            });
+
+            // Config pages
+            if (configFiles.length) {
+                configSection.classList.remove('hidden');
+                configPagesDiv.innerHTML = '';
+                configFiles.forEach(name => {
+                    const info = files.get(name);
+                    const div = document.createElement('div');
+                    div.className = 'flex items-center gap-3 p-2 bg-yellow-50 rounded-lg opacity-60';
+                    div.innerHTML = `
+                        <img src="${info.dataUrl}" class="w-12 h-9 object-cover rounded">
+                        <p class="text-xs text-gray-500 truncate flex-1">${name}</p>
+                        <button class="text-red-400 hover:text-red-600 text-xs" data-remove="${name}">删除</button>`;
+                    configPagesDiv.appendChild(div);
+                });
+            } else {
+                configSection.classList.add('hidden');
+            }
+
+            // Remove buttons
+            document.querySelectorAll('[data-remove]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    files.delete(btn.dataset.remove);
+                    renderThumbs();
+                    renderMapping();
+                });
+            });
+
+            // Auto-fill values
+            listPagesDiv.querySelectorAll('input[data-list]').forEach(input => {
+                const info = files.get(input.dataset.list);
+                if (info.orderIds) input.value = info.orderIds;
+                input.addEventListener('input', () => { info.orderIds = input.value; });
+            });
+            detailPagesDiv.querySelectorAll('input[data-detail]').forEach(input => {
+                const info = files.get(input.dataset.detail);
+                if (info.orderId) input.value = info.orderId;
+                input.addEventListener('input', () => { info.orderId = input.value; });
+            });
+        }
+
+        /* ======== Merge ======== */
+        mergeBtn.addEventListener('click', async () => {
+            const mapping = { list_pages: [], detail_pages: [] };
+            const warnings = [];
+
+            for (const [name, info] of files) {
+                if (info.type === 'config') continue;
+                if (info.type === 'list') {
+                    const ids = (info.orderIds || '').split(',').map(s => s.trim()).filter(Boolean);
+                    if (!ids.length) {
+                        warnings.push(`列表页 "${name}" 未填写工单号（将不匹配详情页，仅输出列表页本身）`);
+                    }
+                    mapping.list_pages.push({ file: name, order_ids: ids });
+                } else if (info.type === 'detail') {
+                    const id = (info.orderId || '').trim();
+                    if (!id) {
+                        warnings.push(`详情页 "${name}" 未填写工单号（将不会被匹配）`);
+                        continue; // 跳过无 ID 的详情页
+                    }
+                    mapping.detail_pages.push({ file: name, order_id: id });
+                }
+            }
+
+            if (!mapping.list_pages.length) { alert('请至少标注一个列表页'); return; }
+
+            if (warnings.length > 0) {
+                const msg = '以下问题需确认：\n\n' + warnings.join('\n') + '\n\n是否继续拼接？';
+                if (!confirm(msg)) return;
+            }
+
+            const fd = new FormData();
+            for (const [name, info] of files) {
+                if (info.type === 'config') continue;
+                fd.append('images', info.file, name);
+            }
+            fd.append('mapping', JSON.stringify(mapping));
+
+            statusText.textContent = '拼接中...';
+            mergeBtn.disabled = true;
+
+            try {
+                const resp = await fetch('/api/merge', { method: 'POST', body: fd });
+                if (!resp.ok) throw new Error(await resp.text());
+                const blob = await resp.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'merged.zip';
+                a.click();
+                URL.revokeObjectURL(url);
+                statusText.textContent = '拼接完成，已下载！';
+            } catch (e) {
+                statusText.textContent = '错误: ' + e.message;
+            } finally {
+                mergeBtn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
